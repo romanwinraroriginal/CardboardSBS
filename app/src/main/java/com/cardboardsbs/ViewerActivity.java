@@ -22,6 +22,7 @@ public class ViewerActivity extends Activity implements StereoRenderer.Callback 
     private VirtualDisplay vd;
     private int displayId = -1;
     private Injector inj;
+    private PadMixer mixer;
     private String pkg;
     private int w, h, dpi;
     private boolean restart;
@@ -49,8 +50,24 @@ public class ViewerActivity extends Activity implements StereoRenderer.Callback 
             Toast.makeText(this, "Ввод с геймпада недоступен: " + t, Toast.LENGTH_LONG).show();
         }
 
-        renderer = new StereoRenderer(w, h, Prefs.scale(this), Prefs.ipd(this),
-                Prefs.k1(this), Prefs.k2(this), this);
+        if (inj != null && Prefs.geti(this, "gyro", 1) == 1) {
+            mixer = new PadMixer(this, inj, Prefs.gyroGain(this), Prefs.gyroDz(this),
+                    Prefs.geti(this, "gyro_invh", 0) == 1, Prefs.geti(this, "gyro_invv", 0) == 1);
+            if (!mixer.hasGyro()) {
+                Toast.makeText(this, "В телефоне нет гироскопа", Toast.LENGTH_LONG).show();
+                mixer = null;
+            } else if (!mixer.hasPad()) {
+                Toast.makeText(this, "Геймпад не найден: поворот головой заработает после подключения геймпада", Toast.LENGTH_LONG).show();
+            }
+        }
+
+        float[] qr = Prefs.qrProfile(this);
+        float k1 = qr != null ? qr[4] : Prefs.k1(this);
+        float k2 = qr != null ? qr[5] : Prefs.k2(this);
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        renderer = new StereoRenderer(w, h, Prefs.scale(this), Prefs.ipd(this), k1, k2,
+                qr, dm.xdpi, dm.ydpi, Prefs.qrFix(this), this);
         gl = new GLSurfaceView(this);
         gl.setEGLContextClientVersion(2);
         gl.setPreserveEGLContextOnPause(true);
@@ -84,6 +101,7 @@ public class ViewerActivity extends Activity implements StereoRenderer.Callback 
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                                 | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
                 displayId = vd.getDisplay().getDisplayId();
+                if (mixer != null) mixer.setDisplay(displayId);
                 launchGame();
             } else {
                 vd.setSurface(s);
@@ -130,14 +148,24 @@ public class ViewerActivity extends Activity implements StereoRenderer.Callback 
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
         if (inj != null && displayId >= 0) {
+            if (mixer != null && mixer.accept(e)) return true;
             inj.motion(e, displayId);
             return true;
         }
         return super.dispatchGenericMotionEvent(e);
     }
 
-    @Override protected void onResume() { super.onResume(); gl.onResume(); }
-    @Override protected void onPause() { gl.onPause(); super.onPause(); }
+    @Override protected void onResume() {
+        super.onResume();
+        gl.onResume();
+        if (mixer != null) mixer.start();
+    }
+
+    @Override protected void onPause() {
+        if (mixer != null) mixer.stop();
+        gl.onPause();
+        super.onPause();
+    }
 
     @Override protected void onDestroy() {
         if (vd != null) { vd.release(); vd = null; }

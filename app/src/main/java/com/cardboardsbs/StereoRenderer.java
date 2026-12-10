@@ -22,15 +22,18 @@ final class StereoRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnF
             "varying vec2 vUV;\n" +
             "void main(){ vUV = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }\n";
 
+    // p = положение пикселя относительно центра линзы в «тангенсах углов».
+    // Дальше полином Cardboard: q = p*(1 + k1 r^2 + k2 r^4), по q берём точку картинки.
     private static final String FS =
             "#extension GL_OES_EGL_image_external : require\n" +
             "precision highp float;\n" +
             "varying vec2 vUV;\n" +
             "uniform samplerExternalOES uTex;\n" +
             "uniform mat4 uTexMat;\n" +
-            "uniform float uShift, uEyeAspect, uTexAspect, uScale, uK1, uK2;\n" +
+            "uniform vec2 uEyeSize, uCenter, uPxToTan;\n" +
+            "uniform float uTexAspect, uScale, uK1, uK2;\n" +
             "void main(){\n" +
-            "  vec2 p = vec2((vUV.x - 0.5 - uShift) * 2.0 * uEyeAspect, (vUV.y - 0.5) * 2.0);\n" +
+            "  vec2 p = (vUV*uEyeSize - uCenter) * uPxToTan;\n" +
             "  float r2 = dot(p,p);\n" +
             "  float f = 1.0 + uK1*r2 + uK2*r2*r2;\n" +
             "  vec2 q = p * f;\n" +
@@ -40,10 +43,11 @@ final class StereoRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnF
             "}\n";
 
     private final int texW, texH;
-    private final float scale, ipd, k1, k2;
+    private final float scale, ipd, k1, k2, xdpi, ydpi, fix;
+    private final float[] qr;
     private final Callback cb;
 
-    private int prog, tex, aPos, uTexMat, uShift, uEyeAspect, uTexAspect, uScale, uK1, uK2;
+    private int prog, tex, aPos, uTexMat, uEyeSize, uCenter, uPxToTan, uTexAspect, uScale, uK1, uK2;
     private SurfaceTexture st;
     private Surface surface;
     private final float[] texMat = new float[16];
@@ -52,9 +56,16 @@ final class StereoRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnF
     private int vw = 1, vh = 1;
     private FloatBuffer quad;
 
-    StereoRenderer(int texW, int texH, float scale, float ipd, float k1, float k2, Callback cb) {
+    /**
+     * @param ipd  ручной сдвиг центров глаз (доли ширины глаза), если qr == null
+     * @param qr   профиль линз {screenToLens, interLens, trayToLens, align, k1, k2} или null
+     * @param fix  поправка масштаба для профиля QR (на случай неточного dpi экрана)
+     */
+    StereoRenderer(int texW, int texH, float scale, float ipd, float k1, float k2,
+                   float[] qr, float xdpi, float ydpi, float fix, Callback cb) {
         this.texW = texW; this.texH = texH;
         this.scale = scale; this.ipd = ipd; this.k1 = k1; this.k2 = k2;
+        this.qr = qr; this.xdpi = xdpi; this.ydpi = ydpi; this.fix = fix;
         this.cb = cb;
         Matrix.setIdentityM(texMat, 0);
     }
@@ -67,8 +78,9 @@ final class StereoRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnF
         prog = link(VS, FS);
         aPos = GLES20.glGetAttribLocation(prog, "aPos");
         uTexMat = GLES20.glGetUniformLocation(prog, "uTexMat");
-        uShift = GLES20.glGetUniformLocation(prog, "uShift");
-        uEyeAspect = GLES20.glGetUniformLocation(prog, "uEyeAspect");
+        uEyeSize = GLES20.glGetUniformLocation(prog, "uEyeSize");
+        uCenter = GLES20.glGetUniformLocation(prog, "uCenter");
+        uPxToTan = GLES20.glGetUniformLocation(prog, "uPxToTan");
         uTexAspect = GLES20.glGetUniformLocation(prog, "uTexAspect");
         uScale = GLES20.glGetUniformLocation(prog, "uScale");
         uK1 = GLES20.glGetUniformLocation(prog, "uK1");
@@ -122,15 +134,36 @@ final class StereoRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnF
         GLES20.glEnableVertexAttribArray(aPos);
         GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quad);
 
-        int eyeW = vw / 2;
-        eye(0, eyeW, ipd);            // левый глаз
-        eye(vw - eyeW, eyeW, -ipd);   // правый глаз
+        float eyeW = vw / 2f, eyeH = vh;
+        float ptx, pty, cy, cxL, cxR;
+        if (qr == null) {
+            // ручной режим: единица = половина высоты глаза, центр сдвигается ползунком
+            ptx = pty = 2f / eyeH;
+            cy = eyeH / 2f;
+            cxL = eyeW * (0.5f + ipd);
+            cxR = eyeW * (0.5f - ipd);
+        } else {
+            // режим QR: физические размеры из профиля линз
+            float mppx = 0.0254f / xdpi, mppy = 0.0254f / ydpi;   // метров на пиксель
+            ptx = mppx / qr[0] * fix;
+            pty = mppy / qr[0] * fix;
+            float ipdPx = qr[1] / mppx;
+            cxL = eyeW - ipdPx / 2f;
+            cxR = ipdPx / 2f;
+            float trayPx = qr[2] / mppy;
+            int align = (int) qr[3];
+            cy = align == 0 ? trayPx : (align == 2 ? eyeH - trayPx : eyeH / 2f);
+        }
+        GLES20.glUniform2f(uEyeSize, eyeW, eyeH);
+        GLES20.glUniform2f(uPxToTan, ptx, pty);
+
+        eye(0, (int) eyeW, cxL, cy);
+        eye(vw - (int) eyeW, (int) eyeW, cxR, cy);
     }
 
-    private void eye(int x, int w, float shift) {
+    private void eye(int x, int w, float cx, float cy) {
         GLES20.glViewport(x, 0, w, vh);
-        GLES20.glUniform1f(uShift, shift);
-        GLES20.glUniform1f(uEyeAspect, w / (float) vh);
+        GLES20.glUniform2f(uCenter, cx, cy);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
     }
 

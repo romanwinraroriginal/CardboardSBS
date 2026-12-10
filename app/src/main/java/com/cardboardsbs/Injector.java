@@ -39,6 +39,10 @@ final class Injector {
         }
     }
 
+    void raw(InputEvent ev, int displayId) {
+        send(ev, displayId);
+    }
+
     void key(KeyEvent e, int displayId) {
         send(new KeyEvent(e), displayId);
     }
